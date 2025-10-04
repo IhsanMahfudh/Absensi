@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Aplikasi Absensi - Face + Lokasi</title>
+  <style>
+    body{font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial;margin:16px}
+    video{width:320px;height:240px;background:#000}
+    canvas{display:none}
+    input,button{margin:6px 0;padding:8px}
+    .row{display:flex;gap:12px;align-items:center}
+  </style>
+</head>
+<body>
+  <h2>Aplikasi Absensi (Face recognition + Geolocation)</h2>
+  <p>Catatan: perlu HTTPS. Ganti ENROLL_URL / ATTEND_URL di bawah dengan URL Google Apps Script Web App Anda.</p>
+
+  <div class="row">
+    <video id="video" autoplay muted></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div>
+    <label>Nama untuk enrol:</label><br>
+    <input id="nameInput" placeholder="Nama lengkap" />
+    <button id="enrollBtn">Enroll (daftar wajah)</button>
+  </div>
+
+  <div>
+    <button id="checkBtn">Scan & Absen Sekarang</button>
+    <p id="status"></p>
+  </div>
+
+  <script src="https://unpkg.com/face-api.js@0.22.2/dist/face-api.min.js"></script>
+  <script>
+    // === CONFIG: ganti dengan URL web app Apps Script Anda ===
+    const ENROLL_URL = 'https://script.google.com/macros/s/AKfycbx.../exec?mode=enroll'; // ganti
+    const ATTEND_URL = 'https://script.google.com/macros/s/AKfycbx.../exec?mode=attend'; // ganti
+    // ========================================================
+
+    const video = document.getElementById('video');
+    const overlay = document.getElementById('overlay');
+    const statusEl = document.getElementById('status');
+
+    async function loadModels(){
+      statusEl.innerText = 'Memuat model...';
+      // models must di-host atau via CDN; face-api akan memanggil URL relatif jika Anda taruh di folder /models
+      await faceapi.nets.tinyFaceDetector.loadFromUri('https://justadummycdn.com/models')
+      await faceapi.nets.faceLandmark68Net.loadFromUri('https://justadummycdn.com/models')
+      await faceapi.nets.faceRecognitionNet.loadFromUri('https://justadummycdn.com/models')
+      statusEl.innerText = 'Model siap (pastikan Anda sudah menyediakan model atau ganti path loadFromUri).';
+    }
+
+    async function startCamera(){
+      const stream = await navigator.mediaDevices.getUserMedia({video:true});
+      video.srcObject = stream;
+      await video.play();
+      overlay.width = video.videoWidth || 320;
+      overlay.height = video.videoHeight || 240;
+    }
+
+    function euclidean(a,b){
+      let s=0; for(let i=0;i<a.length;i++){s+=(a[i]-b[i])**2} return Math.sqrt(s)
+    }
+
+    async function captureDescriptor(){
+      const options = new faceapi.TinyFaceDetectorOptions();
+      const detection = await faceapi.detectSingleFace(video, options).withFaceLandmarks().withFaceDescriptor();
+      if(!detection) return null;
+      return Array.from(detection.descriptor);
+    }
+
+    async function enroll(){
+      const name = document.getElementById('nameInput').value.trim();
+      if(!name) return alert('Masukkan nama untuk enrol');
+      statusEl.innerText = 'Ambil 3 foto untuk enrol, tunggu...';
+      const descriptors = [];
+      for(let i=0;i<3;i++){
+        statusEl.innerText = `Mengambil foto ${i+1}/3...`;
+        await new Promise(r=>setTimeout(r,800));
+        const d = await captureDescriptor();
+        if(!d){ i--; statusEl.innerText='Wajah tidak terdeteksi, coba ulang posisi'; await new Promise(r=>setTimeout(r,800)); continue; }
+        descriptors.push(d);
+      }
+      statusEl.innerText = 'Kirim data enrol ke server...';
+      // kirim ke server (Apps Script) untuk disimpan di Sheet
+      await fetch(ENROLL_URL,{
+        method:'POST',headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({name,descriptors})
+      }).then(r=>r.json()).then(j=>{
+        if(j.success) statusEl.innerText='Enroll sukses.'; else statusEl.innerText='Enroll gagal: '+(j.message||'unknown');
+      }).catch(e=>{statusEl.innerText='Gagal kirim: '+e.message});
+    }
+
+    async function doAttendance(){
+      statusEl.innerText='Ambil lokasi...';
+      let geo = {lat:null,lon:null,acc:null};
+      try{
+        const pos = await new Promise((res,rej)=>navigator.geolocation.getCurrentPosition(res,rej,{enableHighAccuracy:true,timeout:8000}));
+        geo.lat = pos.coords.latitude; geo.lon = pos.coords.longitude; geo.acc = pos.coords.accuracy;
+      }catch(e){ statusEl.innerText='Gagal dapat lokasi: '+e.message; /* kita tetap lanjut tanpa lokasi */ }
+
+      statusEl.innerText='Ambil descriptor wajah...';
+      const d = await captureDescriptor();
+      if(!d) return statusEl.innerText='Wajah tidak terdeteksi. Pastikan pencahayaan cukup.';
+
+      statusEl.innerText='Ambil daftar enrolled dari server...';
+      let users = [];
+      try{
+        const resp = await fetch(ENROLL_URL+'?mode=list'); // endpoint yang sama bisa di-extend untuk list
+        users = await resp.json();
+      }catch(e){ return statusEl.innerText='Gagal ambil daftar pengguna: '+e.message }
+
+      // pencocokan sederhana: bandingkan descriptor dengan semua descriptor tiap user (ambil jarak min)
+      let best = {name:null,dist:999}
+      for(const u of users){
+        for(const desc of u.descriptors){
+          const dist = euclidean(d, desc);
+          if(dist < best.dist){ best = {name:u.name,dist}; }
+        }
+      }
+      const threshold = 0.60; // default, bisa disesuaikan
+      if(best.dist <= threshold){
+        statusEl.innerText = `Cocok: ${best.name} (dist=${best.dist.toFixed(3)}). Mengirim absen...`;
+        // kirim ke sheet attendance
+        const payload = {name:best.name,dist:best.dist,geo,ts:(new Date()).toISOString()};
+        await fetch(ATTEND_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})
+          .then(r=>r.json()).then(j=>{ if(j.success) statusEl.innerText='Absen tercatat.'; else statusEl.innerText='Gagal catat absen: '+(j.message||'unknown')})
+          .catch(e=>statusEl.innerText='Gagal kirim absen: '+e.message);
+      } else {
+        statusEl.innerText = `Tidak dikenali (jarak terdekat ${best.dist.toFixed(3)}). Jika ini Anda, gunakan proses enrol.`;
+      }
+    }
+
+    document.getElementById('enrollBtn').addEventListener('click',()=>enroll());
+    document.getElementById('checkBtn').addEventListener('click',()=>doAttendance());
+
+    // init
+    (async ()=>{
+      try{ await loadModels(); }catch(e){ console.error(e); statusEl.innerText='Gagal muat model, periksa path loadFromUri dalam kode.' }
+      try{ await startCamera(); }catch(e){ statusEl.innerText='Gagal akses kamera: '+e.message }
+    })();
+  </script>
+
+  <!--
+    === SERVER SIDE (Google Apps Script) - contoh paste ke script.google.com ===
+
+    const SHEET_ID = 'GANTI_DENGAN_ID_SPREADSHEET';
+
+    function doGet(e){
+      const mode = e.parameter.mode;
+      if(mode=='list'){
+        const ss = SpreadsheetApp.openById(SHEET_ID);
+        const sh = ss.getSheetByName('Users');
+        const data = sh.getDataRange().getValues();
+        // asumsi header: Name | Descriptors(JSON)
+        const arr = [];
+        for(let i=1;i<data.length;i++){
+          const name = data[i][0];
+          const descJson = data[i][1];
+          try{ const descriptors = JSON.parse(descJson); arr.push({name,descriptors}); }catch(e){ }
+        }
+        return ContentService.createTextOutput(JSON.stringify(arr)).setMimeType(ContentService.MimeType.JSON);
+      }
+      return ContentService.createTextOutput(JSON.stringify({success:false,message:'invalid mode'})).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    function doPost(e){
+      const mode = e.parameter && e.parameter.mode;
+      const body = e.postData && e.postData.contents ? JSON.parse(e.postData.contents) : {};
+      const ss = SpreadsheetApp.openById(SHEET_ID);
+      if(mode=='enroll'){
+        const sh = ss.getSheetByName('Users') || ss.insertSheet('Users');
+        // append row: name | descriptors JSON
+        sh.appendRow([body.name, JSON.stringify(body.descriptors), new Date()]);
+        return ContentService.createTextOutput(JSON.stringify({success:true})).setMimeType(ContentService.MimeType.JSON);
+      } else if(mode=='attend'){
+        const sh = ss.getSheetByName('Attendance') || ss.insertSheet('Attendance');
+        // columns: timestamp, name, dist, lat, lon, acc
+        sh.appendRow([body.ts||new Date().toISOString(), body.name, body.dist, body.geo && body.geo.lat, body.geo && body.geo.lon, body.geo && body.geo.acc]);
+        return ContentService.createTextOutput(JSON.stringify({success:true})).setMimeType(ContentService.MimeType.JSON);
+      }
+      return ContentService.createTextOutput(JSON.stringify({success:false,message:'invalid mode'})).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    DEPLOY: Publish -> Deploy as web app. Set "Execute as: Me" and "Who has access: Anyone, even anonymous" (atau organisasi Anda) lalu gunakan URL web app untuk ENROLL_URL dan ATTEND_URL.
+
+    Catatan keamanan: jangan biarkan akses anonim jika datanya sensitif — gunakan izin Google dan OAuth.
+  -->
+
+</body>
+</html>
